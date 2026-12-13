@@ -48,6 +48,14 @@ ekf_filter_node:
     # How long to wait for a sensor before declaring it timed out (seconds).
     sensor_timeout: 0.1
 
+    # Odometry and IMU share the same sim timestamps but arrive through the
+    # bridge in slightly different order.  Without lag smoothing,
+    # robot_localization silently DISCARDS any measurement older than its
+    # last update — once the 100 Hz IMU was actually connected, every wheel
+    # odometry message was dropped and /odometry/filtered stayed at (0,0).
+    smooth_lagged_data: true
+    history_length: 1.0
+
     # ── Robot geometry ────────────────────────────────────────────────────────
     # two_d_mode = true means z, roll, pitch are ignored.
     # Romi is a flat differential-drive robot — always true for us.
@@ -83,8 +91,12 @@ ekf_filter_node:
     # Config array:
     # [x,    y,     z,     roll,  pitch, yaw,   vx,    vy,    vz,
     #  vroll, vpitch, vyaw,  ax,    ay,    az   ]
-    odometry0: /model/romi/odometry
-    odometry0_config: [true,  true,  false,
+    # NOTE: robot_localization's parameter prefix is "odom0", not "odometry0".
+    # With the old "odometry0_*" names the wheel odometry was silently
+    # ignored (and the IMU was not published on /imu), so the EKF had no
+    # inputs and /odometry/filtered was never published.
+    odom0: /model/romi/odometry
+    odom0_config: [true,  true,  false,
                        false, false, true,
                        true,  false, false,
                        false, false, true,
@@ -92,9 +104,9 @@ ekf_filter_node:
 
     # differential: false = measurements are in the odometry (world) frame
     # relative: false = measurements are absolute, not relative to last reading
-    odometry0_differential: false
-    odometry0_relative: false
-    odometry0_queue_size: 10
+    odom0_differential: false
+    odom0_relative: false
+    odom0_queue_size: 10
 
     # Pose covariance: how much we trust the odometry POSITION & HEADING.
     # The encoder plugin reads ground-truth pose so position is reliable.
@@ -103,8 +115,12 @@ ekf_filter_node:
     #          vx_var, vy_var, vz_var, vroll_var, vpitch_var, vyaw_var,
     #          ax_var, ay_var, az_var]
     # (6x6 pose matrix diagonal, then 6x6 twist matrix diagonal)
-    odometry0_pose_rejection_threshold: 5.0
-    odometry0_twist_rejection_threshold: 1.0
+    # No Mahalanobis rejection: Gazebo messages carry no covariance (all
+    # zeros → robot_localization substitutes ~1e-9), so ANY difference
+    # between filter and measurement looks like an outlier.  With the IMU
+    # initialising the filter at (0,0) and odometry starting at the spawn
+    # pose (1,1), a threshold of 5 rejected every odometry pose forever and
+    # /odometry/filtered never moved.
 
     # ── Sensor 2: IMU ─────────────────────────────────────────────────────────
     # Published at 100 Hz from Gazebo's ignition-gazebo-imu-system plugin.
@@ -143,8 +159,7 @@ ekf_filter_node:
     imu0_remove_gravitational_acceleration: true
 
     imu0_queue_size: 10
-    imu0_pose_rejection_threshold: 5.0
-    imu0_twist_rejection_threshold: 1.0
+    # (no rejection thresholds — see odom0 above)
 
     # ── Process noise covariance ──────────────────────────────────────────────
     # This matrix describes how much the state can change between predictions.

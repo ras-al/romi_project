@@ -23,6 +23,9 @@ def getKey(timeout=0.1):
 class HoldToMoveTeleop(Node):
     def __init__(self):
         super().__init__('hold_to_move_teleop')
+        # Romi wheel limit is 10 rad/s * 0.035 m = 0.35 m/s
+        self.lin = self.declare_parameter('linear_speed', 0.25).value
+        self.ang = self.declare_parameter('angular_speed', 1.5).value
         self.pub = self.create_publisher(Twist, '/model/romi/cmd_vel', 10)
         self.timer = self.create_timer(0.1, self.loop)
         self.get_logger().info("Ready! HOLD Arrow Keys to move. RELEASE to stop. (CTRL-C to quit)")
@@ -32,13 +35,13 @@ class HoldToMoveTeleop(Node):
         twist = Twist()
         
         if key == '\x1b[A':   # Up Arrow
-            twist.linear.x = 0.5
+            twist.linear.x = self.lin
         elif key == '\x1b[B': # Down Arrow
-            twist.linear.x = -0.5
+            twist.linear.x = -self.lin
         elif key == '\x1b[D': # Left Arrow
-            twist.angular.z = 1.0
+            twist.angular.z = self.ang
         elif key == '\x1b[C': # Right Arrow
-            twist.angular.z = -1.0
+            twist.angular.z = -self.ang
         elif key == '\x03':   # CTRL-C
             rclpy.shutdown()
             return

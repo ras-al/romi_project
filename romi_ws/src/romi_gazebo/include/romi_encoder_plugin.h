@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <chrono>
+#include <mutex>
 
 // Forward declarations
 class WheelWithEncoder;
@@ -91,6 +92,14 @@ private:
   ignition::transport::Node::Publisher odom_pub_;
   std::string cmd_vel_topic_;
   std::string odometry_topic_;
+  std::string odom_frame_id_;
+  std::string base_frame_id_;
+
+  // "ground_truth" (pose copied from Gazebo) or "encoders" (dead reckoning)
+  bool use_ground_truth_odom_;
+
+  // OnCmdVel runs on an ignition-transport thread; PreUpdate on the sim thread.
+  std::mutex cmd_mutex_;
 
   // Robot parameters
   double wheel_radius_;           // Wheel radius in meters

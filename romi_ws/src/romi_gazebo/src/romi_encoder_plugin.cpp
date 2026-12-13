@@ -28,6 +28,9 @@ namespace gazebo {
 RomiEncoderPlugin::RomiEncoderPlugin()
     : cmd_vel_topic_("/model/romi/cmd_vel"),
       odometry_topic_("/model/romi/odometry"),
+      odom_frame_id_("odom"),
+      base_frame_id_("base_link"),
+      use_ground_truth_odom_(true),
       wheel_radius_(0.035),
       wheel_base_(0.14),
       encoder_ticks_per_rotation_(1440),
@@ -85,6 +88,8 @@ void RomiEncoderPlugin::Configure(
   std::cout << "  PID gains: Kp=" << pid_kp_ << ", Ki=" << pid_ki_ << ", Kd=" << pid_kd_ << std::endl;
   std::cout << "  Cmd vel topic: " << cmd_vel_topic_ << std::endl;
   std::cout << "  Odometry topic: " << odometry_topic_ << std::endl;
+  std::cout << "  Odometry source: "
+            << (use_ground_truth_odom_ ? "ground_truth" : "encoders") << std::endl;
 }
 
 void RomiEncoderPlugin::PreUpdate(
@@ -156,6 +161,7 @@ void RomiEncoderPlugin::PreUpdate(
   }
   
   if (should_update_encoders) {
+    std::lock_guard<std::mutex> lock(cmd_mutex_);
     // Clamp dt to reasonable values
     if (encoder_dt > 0.1 || encoder_dt < 0.0) {
       encoder_dt = control_dt_;
@@ -220,12 +226,12 @@ void RomiEncoderPlugin::PostUpdate(
     const UpdateInfo &_info,
     const EntityComponentManager &_ecm) {
   
-  // Read ground-truth model pose from Gazebo physics.
-  // This keeps the published odometry perfectly synchronized with the
-  // simulation, preventing drift caused by collisions or wheel slip
-  // that encoder integration cannot observe.
+  // In ground_truth mode, overwrite the encoder-integrated pose with the
+  // exact Gazebo model pose (no drift). In encoders mode keep the
+  // dead-reckoned pose from UpdateOdometryFloating() so that the EKF and
+  // SLAM have real drift to correct.
   auto pose_comp = _ecm.Component<components::Pose>(model_entity_);
-  if (pose_comp) {
+  if (use_ground_truth_odom_ && pose_comp) {
     const auto &pose = pose_comp->Data();
     x_   = pose.Pos().X();
     y_   = pose.Pos().Y();
@@ -249,6 +255,8 @@ void RomiEncoderPlugin::OnCmdVel(const msgs::Twist &_msg) {
   double left_angular_vel = -v_left / wheel_radius_;
   double right_angular_vel = -v_right / wheel_radius_;
   
+  std::lock_guard<std::mutex> lock(cmd_mutex_);
+
   // Store exact desired angular velocities to send smoothly to Gazebo
   ideal_left_angular_vel_ = left_angular_vel;
   ideal_right_angular_vel_ = right_angular_vel;
@@ -292,6 +300,23 @@ void RomiEncoderPlugin::LoadParameters(const std::shared_ptr<const sdf::Element>
   }
   if (_sdf->HasElement("odometry_topic")) {
     odometry_topic_ = _sdf->Get<std::string>("odometry_topic");
+  }
+  if (_sdf->HasElement("odom_frame_id")) {
+    odom_frame_id_ = _sdf->Get<std::string>("odom_frame_id");
+  }
+  if (_sdf->HasElement("base_frame_id")) {
+    base_frame_id_ = _sdf->Get<std::string>("base_frame_id");
+  }
+  if (_sdf->HasElement("odom_source")) {
+    const std::string src = _sdf->Get<std::string>("odom_source");
+    if (src == "encoders") {
+      use_ground_truth_odom_ = false;
+    } else if (src == "ground_truth") {
+      use_ground_truth_odom_ = true;
+    } else {
+      std::cerr << "[RomiEncoderPlugin] Unknown odom_source '" << src
+                << "' (expected ground_truth|encoders); using ground_truth" << std::endl;
+    }
   }
 }
 
@@ -412,8 +437,15 @@ void RomiEncoderPlugin::PublishOdometry(const UpdateInfo &_info) {
       std::chrono::duration_cast<std::chrono::seconds>(_info.simTime).count());
   odom_msg.mutable_header()->mutable_stamp()->set_nsec(
       std::chrono::duration_cast<std::chrono::nanoseconds>(_info.simTime).count() % 1000000000);
-  odom_msg.mutable_header()->add_data()->set_key("frame_id");
-  odom_msg.mutable_header()->mutable_data(0)->add_value("odom");
+  // ros_gz_bridge maps these header entries to frame_id / child_frame_id.
+  // Without child_frame_id the ROS message has an empty child frame and
+  // robot_localization cannot use the twist part of the odometry.
+  auto *frame = odom_msg.mutable_header()->add_data();
+  frame->set_key("frame_id");
+  frame->add_value(odom_frame_id_);
+  auto *child = odom_msg.mutable_header()->add_data();
+  child->set_key("child_frame_id");
+  child->add_value(base_frame_id_);
   
   // Set pose
   msgs::Pose *pose = odom_msg.mutable_pose();

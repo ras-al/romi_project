@@ -3,7 +3,7 @@
 <package format="3">
   <name>romi_gazebo</name>
   <version>0.0.0</version>
-  <description>The romi_gazebo package</description>
+  <description>Gazebo Fortress simulation, autonomous exploration, SLAM and RGB-D dataset recording for the Pololu Romi robot</description>
   <maintainer email="user@todo.todo">user</maintainer>
   <license>TODO: License declaration</license>
 
@@ -23,6 +23,14 @@
   <depend>rviz2</depend>
   <depend>joint_state_publisher</depend>
   <depend>slam_toolbox</depend>
+  <depend>std_msgs</depend>
+
+  <exec_depend>robot_localization</exec_depend>
+  <exec_depend>nav2_map_server</exec_depend>
+  <exec_depend>sensor_msgs_py</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
 
   <build_depend>ignition-gazebo6</build_depend>
   <build_depend>ignition-transport11</build_depend>

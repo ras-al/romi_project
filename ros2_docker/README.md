@@ -208,13 +208,15 @@ ros2 topic pub --rate 10 /model/vehicle_blue/cmd_vel geometry_msgs/msg/Twist \
   "{linear: {x: 0.5}, angular: {z: 0.0}}"
 ```
 
-### Build a ROS2 Workspace
+### Build the Romi Workspace
+
+The repository is mounted at `/romi_project` (and your whole home directory at `/ros2_ws`).
 
 ```bash
 docker compose exec ros2_gazebo bash
-cd /ros2_ws/exploration/romi_robot_demos
+cd /romi_project/romi_ws
 colcon build
-source install/setup.bash
+source install/setup.bash      # new shells source it automatically via the entrypoint
 ```
 
 ### Launch RViz2
@@ -236,7 +238,8 @@ rviz2
 
 ### Mounted Volumes
 
-- **Workspace**: `/ros2_ws/exploration/romi_robot_demos` (home directory mounted as `/ros2_ws`)
+- **This repository**: `/romi_project` (`ROMI_WS=/romi_project/romi_ws` is sourced on start if built)
+- **Home directory**: `/ros2_ws`
 - **X11**: `/tmp/.X11-unix` (for GUI applications)
 - **Gazebo Models**: Persistent volume for custom models
 
@@ -273,7 +276,7 @@ The container is fully equipped to run the end-to-end Romi mapping and data coll
 1. **Start the container and build the workspace**:
    ```bash
    docker compose exec ros2_gazebo bash
-   cd /ros2_ws/Documents/robotics/romi_project/romi_ws
+   cd /romi_project/romi_ws
    colcon build
    source install/setup.bash
    ```
@@ -288,9 +291,9 @@ The container is fully equipped to run the end-to-end Romi mapping and data coll
    ```
 
 The robot will autonomously map the depot, actively avoiding walls and scoring LiDAR clearance using a coverage grid. 
-When the target coverage is hit, the robot will safely auto-stop, save the map (`.pgm` and `.yaml`) via the `nav2_map_server`, and stop the 3D data recorder.
+When the target coverage (or `exploration_timeout`) is hit, the robot stops, pauses the recorder and saves the map (`.pgm` + `.yaml`) into the session folder via `nav2_map_server`. Add `shutdown_on_finish:=true` to close everything automatically.
 
-All datasets (`.ply` point clouds, `.jpg` RGB frames, `camera_info.json`, `images.txt` COLMAP poses, and CSV telemetry) will be safely written to `data/romi_capture_YYYYMMDD_HHMMSS/` in the workspace root.
+All datasets (`.ply` point clouds, RGB/depth frames, `camera_info.json`, COLMAP `cameras.txt`/`images.txt`, CSV telemetry and the map) are written to `romi_ws/data/romi_capture_YYYYMMDD_HHMMSS/`.
 
 ### Gazebo
 - `gz-fortress` (Gazebo Fortress/Ignition Gazebo 6)
@@ -307,9 +310,11 @@ All datasets (`.ply` point clouds, `.jpg` RGB frames, `camera_info.json`, `image
 ros2_docker/
 ├── Dockerfile              # Container definition
 ├── docker-compose.yml      # Docker Compose configuration
-├── docker_entrypoint.sh    # Entrypoint script
+├── docker_entrypoint.sh    # Entrypoint script (sources ROS + the Romi workspace)
+├── Dockerfile.dockerignore # Keeps the build context tiny (only the entrypoint is copied)
 ├── README.md               # This file
-└── verify_setup.sh         # Setup verification script
+├── verify_setup.sh         # Checks every dependency of romi_control.launch.py (container or native)
+└── tugbot_depot/           # Original Depot world + thumbnails (reference copy; the package uses romi_ws/src/romi_gazebo/models/tugbot_depot.sdf)
 ```
 
 ## Quick Reference

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 import os
+import subprocess
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument
+from launch.actions import (IncludeLaunchDescription, DeclareLaunchArgument,
+                            EmitEvent, RegisterEventHandler, OpaqueFunction)
+from launch.event_handlers import OnProcessExit, OnShutdown
+from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch.conditions import IfCondition
 from launch_ros.actions import Node
 
@@ -28,14 +32,28 @@ def generate_launch_description():
     launch_args = [
         DeclareLaunchArgument('explore', default_value='true'),
         DeclareLaunchArgument('coverage_stop_cells', default_value='600'),
-        DeclareLaunchArgument('exploration_timeout', default_value='0.0'),
+        DeclareLaunchArgument('exploration_timeout', default_value='0.0',
+                              description='Stop exploring after N sim-seconds (0 = off)'),
+        DeclareLaunchArgument('record', default_value='true',
+                              description='Run data_recorder.py'),
+        DeclareLaunchArgument('rviz', default_value='true'),
+        DeclareLaunchArgument('gui', default_value='true',
+                              description='false = headless Gazebo server (-s)'),
+        DeclareLaunchArgument('shutdown_on_finish', default_value='false',
+                              description='Stop the whole launch when exploration ends '
+                                          '(closes the recorder session cleanly)'),
+        DeclareLaunchArgument('output_root', default_value='',
+                              description='Dataset folder (default <workspace>/data)'),
     ]
 
     # ── Gazebo ────────────────────────────────────────────────────────────────
+    gz_args = PythonExpression([
+        "'-r ' + ('' if '", LaunchConfiguration('gui'), "' == 'true' else '-s --headless-rendering ') + '",
+        sdf_file, "'"])
     gz = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(pkg_gz, 'launch', 'gz_sim.launch.py')),
-        launch_arguments={'gz_args': f'-r {sdf_file}'}.items())
+        launch_arguments={'gz_args': gz_args}.items())
 
     # ── Bridge ────────────────────────────────────────────────────────────────
     # depth_camera/depth_image is the raw 32FC1 depth image from the RGBD sensor
@@ -105,13 +123,17 @@ def generate_launch_description():
                    '--child-frame-id','romi/sensor_mount/lidar'],
         parameters=[sim], output='screen')
 
-    # IMU link: sensor_mount → imu_link (z=0.03 from SDF imu_joint)
+    # IMU: Gazebo stamps IMU messages with frame "romi::imu_link::imu_sensor",
+    # which ros_gz_bridge turns into "romi/imu_link/imu_sensor".  That frame
+    # must exist in TF or robot_localization discards every IMU message.
+    # (The previous child frame "imu_link" is already published by
+    #  robot_state_publisher from the URDF, so it ended up with two parents.)
     tf_mount2imu = Node(
         package='tf2_ros', executable='static_transform_publisher',
         arguments=['--x','0','--y','0','--z','0.03',
                    '--roll','0','--pitch','0','--yaw','0',
                    '--frame-id','romi/sensor_mount',
-                   '--child-frame-id','imu_link'],
+                   '--child-frame-id','romi/imu_link/imu_sensor'],
         parameters=[sim], output='screen')
 
     # ── Scan frame remapper ───────────────────────────────────────────────────
@@ -135,7 +157,9 @@ def generate_launch_description():
             'auto_start': True,
             'odom_topic': '/odometry/filtered',
             'depth_topic': '/depth_camera/depth_image',
-        }], output='screen')
+            'output_root': LaunchConfiguration('output_root'),
+        }], output='screen',
+        condition=IfCondition(LaunchConfiguration('record')))
 
     # ── Explorer ──────────────────────────────────────────────────────────────
     explorer = Node(
@@ -156,7 +180,24 @@ def generate_launch_description():
 
     # ── RViz ──────────────────────────────────────────────────────────────────
     rviz = Node(package='rviz2', executable='rviz2',
-                arguments=['-d', rviz_cfg], parameters=[sim], output='screen')
+                arguments=['-d', rviz_cfg], parameters=[sim], output='screen',
+                condition=IfCondition(LaunchConfiguration('rviz')))
+
+    # Explorer exits after saving the map; optionally stop everything then
+    shutdown_on_finish = RegisterEventHandler(
+        OnProcessExit(target_action=explorer,
+                      on_exit=[EmitEvent(event=Shutdown(reason='exploration finished'))]),
+        condition=IfCondition(LaunchConfiguration('shutdown_on_finish')))
+
+    # `ign gazebo` is a Ruby wrapper: on Ctrl+C launch SIGTERMs the wrapper
+    # after 5 s but the simulation server child keeps running (orphaned
+    # servers then mix their topics into the next run).  Terminate the
+    # server for *this* world file on shutdown.
+    def _kill_orphan_gz(context, *args, **kwargs):
+        subprocess.run(['pkill', '-TERM', '-f', f'gazebo.*{sdf_file}'], check=False)
+        return []
+    cleanup_gz = RegisterEventHandler(OnShutdown(
+        on_shutdown=[OpaqueFunction(function=_kill_orphan_gz)]))
 
     return LaunchDescription([
         *launch_args,
@@ -167,4 +208,5 @@ def generate_launch_description():
         tf_mount2imu,
         remapper, slam,
         recorder, explorer, rviz,
+        shutdown_on_finish, cleanup_gz,
     ])

@@ -9,7 +9,7 @@ The system is designed in a modular, distributed architecture across several ROS
 1. **Simulation Engine (`ros_gz_sim`)**: Gazebo Ignition Fortress simulates the environment (`tugbot_depot.sdf`), handling physics, collision intersections, and rendering.
 2. **Robot Model (`romi_meshes.urdf`)**: A customized URDF representing Romi. The chassis dimensions are explicitly defined (0.16m width) to allow physics-aware navigation. 
 3. **Sensor Plugins**:
-   - **Custom Differential Drive C++ Plugin** (`romi_encoder_plugin.cpp`): Simulates wheel encoders and provides raw odometry (`/model/romi/odometry`).
+   - **Custom Differential Drive C++ Plugin** (`romi_encoder_plugin.cpp`): Simulates wheel encoders + PID motor dynamics and publishes odometry (`/model/romi/odometry`). The SDF parameter `<odom_source>` selects the pose source: `ground_truth` (default, exact Gazebo pose, no drift) or `encoders` (dead reckoning from wheel speeds with realistic drift, starting at 0,0).
    - **2D GPU LiDAR**: 360° scan array.
    - **RealSense RGB-D Camera**: Point clouds (`/depth_camera/points`), RGB images (`/depth_camera/image`), and Depth Maps (`/depth_camera/depth_image`).
    - **IMU**: High-frequency acceleration and angular velocity data.
@@ -103,29 +103,38 @@ The robot continuously sums the left and right lateral distances. If the total p
 - **Autonomy Engine:** `src/romi_gazebo/scripts/autonomous_explorer.py`
 - **Data Pipeline:** `src/romi_gazebo/scripts/data_recorder.py`
 - **EKF Configuration:** `src/romi_gazebo/config/ekf_params.yaml`
-- **URDF / Robot Model:** `src/romi_gazebo/urdf/romi_meshes.urdf`
+- **URDF / Robot Model (RViz):** `src/romi_gazebo/models/romi_meshes.urdf`
+- **SLAM Configuration:** `src/romi_gazebo/config/slam_params.yaml`
 
 ---
 
 ## Outputs & Dataset Format
 
-All data is recorded cleanly into a session-specific folder within the workspace root.
+All data is recorded into a session-specific folder under `<workspace>/data/`
+(override with the `output_root` launch argument or the `ROMI_DATA_DIR` environment variable).
+The recorder publishes the folder path on `/data_recorder/session_dir`, and the explorer saves the SLAM map there when it finishes.
 
 **Example Output Path:**
 `~/Documents/robotics/romi_project/romi_ws/data/romi_capture_20260608_185435/`
+
+A *frame* is saved for every 3rd point cloud (`cloud_every_n`, ~3.3 Hz). Frame assembly waits up to `frame_wait` (1 s) until the RGB image, the depth image and the TF for that exact timestamp have arrived, so every frame is time-consistent.
 
 ### Output Placeholder Schema
 
 ```text
 romi_capture_YYYYMMDD_HHMMSS/
-├── camera_info.json         # RealSense intrinsics (fx, fy, cx, cy, distortion)
-├── images.txt               # COLMAP-ready extrinsic poses (ID QW QX QY QZ TX TY TZ 1 NAME)
+├── frames.csv               # per frame: stamps, camera pose in odom (camera body axes), exact-pose flag, #points
+├── camera_info.json         # intrinsics (fx, fy, cx, cy, distortion); fx = fy ≈ 554.4 for the 60° 640×480 camera
+├── cameras.txt              # COLMAP camera (PINHOLE)
+├── images.txt               # COLMAP poses: world→camera, OpenCV optical axes (ID QW QX QY QZ TX TY TZ 1 NAME)
+├── points3D.txt             # empty (COLMAP "known poses" model)
+├── romi_map_*.pgm / .yaml   # SLAM occupancy grid saved when exploration ends
 ├── ground_truth.csv         # Raw Gazebo World coordinates (X, Y, Z, QX, QY, QZ, QW)
 ├── imu.csv                  # 100Hz acceleration and gyroscope vectors
 ├── odometry.csv             # EKF-Filtered odometry
 ├── odometry_raw.csv         # Direct wheel-encoder odometry (for drift analysis)
 ├── trajectory.csv           # Cleaned X,Y,Z,Q path history
-├── transforms.csv           # Sensor-to-Odom TF tree lookups (time-synced)
+├── transforms.csv           # camera→odom, odom→base_link, map→odom at each frame stamp
 ├── images/
 │   ├── rgb/                 # Synchronized 8-bit JPEG RGB frames
 │   │   ├── frame_000000.jpg
@@ -133,11 +142,39 @@ romi_capture_YYYYMMDD_HHMMSS/
 │   └── depth/               # Synchronized 16-bit PNG Depth maps (in millimetres)
 │       ├── frame_000000.png
 │       └── frame_000001.png
-└── pointclouds/             # Binary Little-Endian PLY files (XYZ + RGB)
+└── pointclouds/             # Binary little-endian PLY (XYZ + RGB) in the camera body frame (x fwd, y left, z up)
     ├── cloud_000000.ply
     └── cloud_000001.ply
 ```
 
 *(Note: Point clouds are saved in binary little-endian format to reduce disk I/O latency, making them 5x smaller and 10x faster to write than ASCII PLYs. Depth maps are converted from Gazebo 32FC1 floats to 16UC1 millimetres, complying with standard Open3D and BundleFusion pipelines).*
+
+## Issues Found & Fixed (Dec 2026 review)
+
+Each of these was reproduced in a headless end-to-end run (`gui:=false rviz:=false`) and verified fixed.
+
+| # | Problem | Effect | Fix |
+|---|---|---|---|
+| 1 | IMU `<topic>` sat inside a nested `<plugin>` instead of `<sensor>` | IMU published on a long auto-generated topic; nothing on `/imu`, `imu.csv` empty | `<topic>imu</topic>` moved into `<sensor>` |
+| 2 | EKF config used `odometry0_*` (robot_localization expects `odom0_*`) | Together with #1 the EKF had **no inputs**: `/odometry/filtered` never published, the explorer always believed it was at (0,0), so it spun every 5 s ("Pose-stuck") and the coverage goal could never be reached | renamed to `odom0_*` |
+| 3 | EKF Mahalanobis rejection thresholds with zero-covariance Gazebo data; no lag smoothing | odometry rejected/dropped as "outliers" or "older than last update" | thresholds removed, `smooth_lagged_data: true` |
+| 4 | odom→base_link TF stamped with `now()+1 ms` (lagging `/clock`) and recorder TF lookups blocking the only executor thread | ~3,600 "extrapolation into the future" failures; most frames had no pose | TF stamped with the odometry message time; non-blocking deferred frame assembly |
+| 5 | RGB/depth paired with clouds as "latest received" | ~75 % of frames had no RGB or a mismatched one | timestamp-matched pairing (≤ 60 ms) |
+| 6 | `images.txt` held camera→world poses in ROS body axes | not valid COLMAP extrinsics | world→camera, OpenCV optical axes, plus `cameras.txt` |
+| 7 | Per-point Python PLY/PointCloud2 loop | seconds per cloud; executor starved | vectorised NumPy (~20 ms per 307k-point cloud) |
+| 8 | Data written to `install/data` with a normal `colcon build` | a clean rebuild deleted all datasets | sessions go to `<workspace>/data` |
+| 9 | IMU frame `romi/imu_link/imu_sensor` missing from TF; `imu_link` had two parents | robot_localization could not use the IMU | static TF for the real IMU frame |
+| 10 | Odometry had no `child_frame_id` | EKF could not use the twist | plugin sets `child_frame_id: base_link` |
+| 11 | Explorer used wall-clock time, blocked 1 s waiting for a service, double-decremented its recovery timer, saved the map to `/tmp` | wrong timeouts when RTF ≠ 1, stalls, short recoveries | sim-clock timers, non-blocking client, map saved in the session folder |
+| 12 | `ign gazebo` server survived Ctrl+C | orphan simulators mixed their topics into the next run | launch terminates its own server on shutdown |
+| 13 | URDF wheels on the wrong sides vs. the SDF | mirrored wheels in RViz | URDF matches the SDF |
+| 14 | SplaTAM "live bridge" imported a non-existent `splatam.slam.SplatAM` API; intrinsics hard-coded wrong (fx 381.3) | could not run | replaced by a working exporter to SplaTAM's `nerfcapture` format |
+
+## Known Limitations
+
+- **Odometry is ground truth by default** (`<odom_source>ground_truth</odom_source>` in the world SDF), so the EKF and SLAM have no drift to correct. Set it to `encoders` for a realistic drift / sensor-fusion study.
+- `ground_truth.csv` comes from `/world/.../dynamic_pose/info` (a `PoseArray` without names). The robot is identified as the entity nearest the spawn pose (1, 1) in the first message.
+- `scan_frame_remapper.py` is now a no-op: `ros_gz_bridge` already converts `romi::sensor_mount::lidar` to `romi/sensor_mount/lidar`. It is kept for compatibility.
+- The explorer is purely reactive (no global planner), so coverage of a large warehouse is slow. A frontier planner on top of `/map` (e.g. Nav2) would explore far faster.
 
 ![alt text](image.jpeg)

@@ -780,6 +780,9 @@
         <sensor name="imu_sensor" type="imu">
           <always_on>1</always_on>
           <update_rate>100</update_rate>
+          <!-- Topic must be a direct child of <sensor>; otherwise Gazebo publishes on
+               /world/world_demo/model/romi/link/imu_link/sensor/imu_sensor/imu -->
+          <topic>imu</topic>
           <imu>
             <angular_velocity>
               <x>
@@ -822,11 +825,6 @@
               </z>
             </linear_acceleration>
           </imu>
-          <plugin
-            filename="ignition-gazebo-imu-system"
-            name="ignition::gazebo::systems::Imu">
-            <topic>imu</topic>
-          </plugin>
         </sensor>
       </link>
 
@@ -848,6 +846,10 @@
         <pid_kp>0.5</pid_kp>
         <pid_ki>0.01</pid_ki>
         <pid_kd>0.05</pid_kd>
+        <!-- ground_truth: odometry pose = exact Gazebo pose (no drift, legacy behaviour)
+             encoders:     odometry pose = integrated wheel velocities (realistic drift,
+                           starts at 0,0 like a real robot; SLAM/EKF must correct it) -->
+        <odom_source>ground_truth</odom_source>
         <cmd_vel_topic>/model/romi/cmd_vel</cmd_vel_topic>
         <odometry_topic>/model/romi/odometry</odometry_topic>
       </plugin>

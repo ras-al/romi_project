@@ -12,10 +12,10 @@ services:
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
       # Mount the entire home directory as ros2_ws for full access
-      # This makes git commands work and provides access to all home directory contents
-      # The workspace (romi_robot_demos) will be at /ros2_ws/exploration/romi_robot_demos
-      # Workspace is accessible at /ros2_ws/exploration/romi_robot_demos
+      # (git config, ssh keys, other projects stay available inside the container)
       - ${HOME}:/ros2_ws:rw
+      # This repository at a fixed path, independent of where it is cloned
+      - ..:/romi_project:rw
       # X11 forwarding for GUI applications (RViz, Gazebo GUI)
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
       # Display environment (uses system USER env var, falls back to ros2_user)
@@ -30,6 +30,7 @@ services:
       - GZ_VERSION=fortress
       - GZ_SIM_RESOURCE_PATH=/usr/share/gz-fortress:/home/${USER:-ros2_user}/.gz
       - GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+      - ROMI_WS=/romi_project/romi_ws
     network_mode: host
     privileged: true
     stdin_open: true

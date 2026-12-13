@@ -20,9 +20,10 @@ else
     export GZ_SIM_SYSTEM_PLUGIN_PATH=/opt/ros/humble/lib
 fi
 
-# If a workspace exists, source it
-if [ -f /ros2_ws/install/setup.bash ]; then
-    source /ros2_ws/install/setup.bash
+# Source the Romi workspace if it has been built inside the container
+ROMI_WS="${ROMI_WS:-/romi_project/romi_ws}"
+if [ -f "${ROMI_WS}/install/setup.bash" ]; then
+    source "${ROMI_WS}/install/setup.bash"
 fi
 
 # Execute the command passed to the container

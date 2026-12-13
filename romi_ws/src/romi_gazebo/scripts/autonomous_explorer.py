@@ -5,11 +5,16 @@ Hybrid Potential Field + State Machine for Autonomous Navigation
 """
 
 import math
+import os
 import random
+import subprocess
 import time as _time
+from pathlib import Path
+
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
@@ -82,6 +87,8 @@ class ReactiveExplorer(Node):
         self.declare_parameter('stuck_dist_threshold', 0.08)
         self.declare_parameter('stuck_window_s',       5.0)
         self.declare_parameter('progress_watchdog_s',  50.0)
+        self.declare_parameter('save_map',             True)
+        self.declare_parameter('map_dir',              '')  # '' → recorder session dir, else /tmp
 
         self.v_lin         = self.get_parameter('linear_speed').value
         self.v_ang         = self.get_parameter('angular_speed').value
@@ -104,6 +111,18 @@ class ReactiveExplorer(Node):
         self.create_subscription(
             Odometry, self.get_parameter('odom_topic').value, self._odom_cb, 10)
 
+        # Recorder publishes its session folder (latched) — maps are saved there
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.session_dir = None
+        self.create_subscription(
+            String, '/data_recorder/session_dir', self._session_cb, latched)
+
+        # One persistent client (the old code created a new client per toggle)
+        self.rec_cli = self.create_client(SetBool, 'toggle_recording')
+        self._map_proc = None
+        self._done_t   = None
+
         self.state       = St.WAITING
         self.scan        = None
         self.rec_on      = False
@@ -120,12 +139,12 @@ class ReactiveExplorer(Node):
 
         self._stuck_x    = None
         self._stuck_y    = None
-        self._stuck_t    = _time.monotonic()
+        self._stuck_t    = self._now()
 
         self.grid        = CoverageGrid(
             self.get_parameter('coverage_cell_size').value)
         self._last_cov   = 0
-        self._last_cov_t = _time.monotonic()
+        self._last_cov_t = self._now()
 
         self._t0         = None
         self._close_t    = 0.0
@@ -135,6 +154,15 @@ class ReactiveExplorer(Node):
             f'Explorer ready  '
             f'obs={self.obs_thr:.2f}  emg={self.emg_thr:.2f}  '
             f'novelty_w={self.novelty_w:.2f}')
+
+    def _now(self) -> float:
+        """Seconds on the node clock (= Gazebo sim time with use_sim_time).
+        Watchdogs/timeouts used wall-clock before, so they fired early or
+        late whenever the simulation ran slower/faster than real time."""
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _session_cb(self, msg: String):
+        self.session_dir = msg.data
 
     def _zone(self, d0: float, d1: float) -> float:
         """Min valid LiDAR range in degree arc [d0, d1]. 0° = forward.
@@ -167,30 +195,46 @@ class ReactiveExplorer(Node):
         return min(valid) if valid else float('inf')
 
     def _set_rec(self, on: bool):
-        if on == self.rec_on:
-            return
-        cli = self.create_client(SetBool, 'toggle_recording')
-        if not cli.wait_for_service(timeout_sec=1.0):
+        # Non-blocking: the old version waited up to 1 s for the service
+        # inside the 20 Hz control loop, freezing steering.
+        if on == self.rec_on or not self.rec_cli.service_is_ready():
             return
         req = SetBool.Request()
         req.data = on
-        cli.call_async(req)
+        self.rec_cli.call_async(req)
         self.rec_on = on
 
-    def _finish(self):
+    def _finish(self, reason: str = 'Coverage goal reached'):
         self.get_logger().info(
-            f'Coverage goal reached ({self.grid.count()} cells). Stopping.')
+            f'{reason} ({self.grid.count()} cells). Stopping.')
         self.cmd_pub.publish(Twist())
         self._set_rec(False)
-        import subprocess
-        ts = _time.strftime('%Y%m%d_%H%M%S')
-        subprocess.Popen([
-            'ros2', 'run', 'nav2_map_server', 'map_saver_cli',
-            '-f', f'/tmp/romi_map_{ts}',
-            '--ros-args', '-p', 'use_sim_time:=true'])
         self.state = St.DONE
-        self.create_timer(
-            3.5, lambda: (_ for _ in ()).throw(ExternalShutdownException()))
+        self._done_t = _time.monotonic()
+
+        if not self.get_parameter('save_map').value:
+            return
+        out = self.get_parameter('map_dir').value or self.session_dir or '/tmp'
+        ts = _time.strftime('%Y%m%d_%H%M%S')
+        prefix = os.path.join(out, f'romi_map_{ts}')
+        try:
+            Path(out).mkdir(parents=True, exist_ok=True)
+            self._map_proc = subprocess.Popen([
+                'ros2', 'run', 'nav2_map_server', 'map_saver_cli',
+                '-f', prefix, '--ros-args', '-p', 'use_sim_time:=true'])
+            self.get_logger().info(f'Saving map → {prefix}.pgm/.yaml')
+        except OSError as e:
+            self.get_logger().error(f'Could not start map_saver_cli: {e}')
+
+    def finished(self) -> bool:
+        """True once DONE and the map saver has exited (or timed out)."""
+        if self.state != St.DONE:
+            return False
+        if self._map_proc is None:
+            return True
+        if self._map_proc.poll() is not None:
+            return True
+        return (_time.monotonic() - self._done_t) > 20.0
 
     def _scan_cb(self, msg: LaserScan):
         self.scan = msg
@@ -213,11 +257,11 @@ class ReactiveExplorer(Node):
             return
 
         if self._t0 is None:
-            self._t0 = _time.monotonic()
-        now = _time.monotonic()
+            self._t0 = self._now()
+        now = self._now()
 
         if self.exp_to > 0 and (now - self._t0) > self.exp_to:
-            self._finish(); return
+            self._finish('Exploration timeout'); return
         if self.grid.count() >= self.cov_stop:
             self._finish(); return
 
@@ -381,7 +425,8 @@ class ReactiveExplorer(Node):
                 self.rev_timer = (3 * math.pi / 2) / self.v_ang
 
             elif self.rev_phase == 'spin':
-                self.rev_timer -= self.DT
+                # (rev_timer is already decremented once per tick above;
+                #  a second decrement here halved the recovery spin)
                 twist.linear.x  = 0.0
                 twist.angular.z = self.v_ang * self.rev_dir
 
@@ -409,7 +454,7 @@ class ReactiveExplorer(Node):
         self.state       = St.SPINNING
         self.spin_dir    = direction
         self.spin_budget = duration         
-        self._last_cov_t = _time.monotonic() 
+        self._last_cov_t = self._now()
 
     def _start_reverse(self, direction: float):
         self.state     = St.REVERSING
@@ -425,7 +470,8 @@ def main(args=None):
     rclpy.init(args=args)
     node = ReactiveExplorer()
     try:
-        rclpy.spin(node)
+        while rclpy.ok() and not node.finished():
+            rclpy.spin_once(node, timeout_sec=0.1)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

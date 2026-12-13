@@ -1,0 +1,5 @@
+# BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile.
+# The build context is the repo root, but the image only needs the entrypoint,
+# so exclude everything else (romi_ws/build, install, log, data ...).
+**
+!ros2_docker/docker_entrypoint.sh
